@@ -1,0 +1,74 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rag-workbench"
+version = "0.2.0"
+description = "Single-user RAG workbench: conversion, indexing, retrieval and an MCP storage layer."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { file = "LICENSE" }
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.30,<1",
+    "openai>=1.50,<3",
+    "httpx>=0.27,<1",
+    "python-dotenv>=1,<2",
+    "python-multipart>=0.0.9,<1",
+    "markitdown>=0.1.0",
+    "openpyxl>=3.1",
+    "xlrd>=2.0",
+    "pymupdf>=1.24",
+    "pymilvus>=2.5,<3",
+    "minio>=7.2,<8",
+    # The workbench talks to the storage gateway over the MCP SDK, so the client
+    # side is a runtime dependency. The gateway and its backends live in the
+    # separate rag-store repository and are not packaged here.
+    "mcp>=2.3,<3",
+    # LightRAG's Neo4j graph storage imports this driver directly when the
+    # ingest profile writes the graph (`full` / `graph`). It is not pulled in by
+    # LightRAG itself, so the workbench declares it.
+    "neo4j>=5,<7",
+    # Workspace members. The control plane shares the run/chunk contracts
+    # (`rag-core`) and speaks the storage ports (`rag-storage`); it never
+    # imports the two planes, which it reaches only over HTTP.
+    "rag-core",
+    "rag-storage",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+]
+# LightRAG is deliberately NOT a dependency. A trimmed copy is vendored under
+# the project root (`LightRAG/`, MIT) and imported at runtime by
+# `rag_core.lightrag_runtime`; the workbench only needs the
+# `lightrag` package, not its server entry point or web UI. See LightRAG/VENDOR.md.
+
+# The application package only. The storage layer (`rag-store`) is a separate
+# service with its own repository, `.env` and entry point; the workbench reaches
+# it over HTTP through the gateway.
+[tool.hatch.build.targets.wheel]
+packages = ["rag_workbench"]
+[project.scripts]
+rag-workbench = "rag_workbench.api.app:main"
+rag-split = "rag_split.app:main"
+rag-ingest = "rag_ingest.app:main"
+# One-off OAuth authorization against the gateway. It lives under
+# `rag_storage.adapters.store` beside `token_store.py`, whose file format it
+# writes; run it once per deployment (or after the gateway is reset), not as a
+# service.
+rag-store-authorize = "rag_storage.adapters.store.authorize:main"
+
+[tool.uv.workspace]
+members = ["rag_core", "rag_storage", "rag_split", "rag_ingest"]
+
+[tool.uv.sources]
+rag-core = { workspace = true }
+rag-storage = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"

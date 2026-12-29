@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from rag_core.engine_api import (Document, EngineCapabilities, GraphExtraction,
                                  Hit, RAGEngine, RetrievalMode, Slice)
-from rag_ingest.engines.lightrag import searching
+from rag_ingest.engines.lightrag import extraction, searching
 from rag_ingest.engines.lightrag.chunking import split
 
 
@@ -47,7 +47,12 @@ class LightRAGEngineAdapter(RAGEngine):
 
     def extract_graph(self, document: Document,
                       slices: list[Slice]) -> GraphExtraction:
-        raise NotImplementedError
+        """Entities and relations from the slices; writes no graph, no vectors.
+
+        Pure on purpose: a vector-only rebuild can reuse an extraction instead
+        of paying for the model again.
+        """
+        return extraction.extract(document, slices)
 
     def write_vectors(self, document: Document, slices: list[Slice]) -> int:
         raise NotImplementedError

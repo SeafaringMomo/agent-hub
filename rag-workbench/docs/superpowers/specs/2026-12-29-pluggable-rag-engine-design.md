@@ -249,12 +249,39 @@ rag_ingest/strategies/          ← 保留：IndexStrategy 协议（入库编排
 
 **难点在 2/3/4**：LightRAG 的 `extract_entities` 需要 `global_config`、`llm_response_cache`、
 `text_chunks_storage` 等一堆构造期对象。要单独调它，得先从引擎实例里把这些取出来。
-如果这条路太脏，**退路**是：`extract_graph` 内部仍走 LightRAG 的 pipeline，但把
-"抽取"和"写入"分两次 pipeline 调用（`process_options="F"` 只切片、`"E"` 只抽取）。
 
-**这一条需要在实现前先做一次探查**（见 §9 第一步）。如果探查发现拆不动，
-接口不变，但 LightRAG 适配器的 `extract_graph` 会退化为"跑完整 pipeline 但拦截
-写入"——不理想，仍是契约允许的实现。
+### 6.1 探查结论（2026-12-29，已实机验证）
+
+**主路可行，不需要退路。** `LightRAG._process_extract_entities(chunk)` 正是我们要
+的形状——它是实例方法，内部取齐 `global_config` / `llm_response_cache` /
+`text_chunks_storage`，**只抽取并返回候选集，不写任何库**（写入在调用方的 stage 3）。
+
+实机跑通一次（1 个切片，返回 4 个实体 + 3 个关系）：
+
+```
+Chunk 1 of 1 extracted 4 Ent + 3 Rel
+returned type: list  len: 1
+  [0] type=tuple
+      part0: dict 4      ← 实体
+      part1: dict 3      ← 关系
+```
+
+返回 `[(entities: dict, relations: dict), ...]`，每条对应一个切片。所以适配器的
+`extract_graph` 就是：构造 chunk dict → 提交到引擎自己的 loop → 把 dict 转成
+`Entity` / `Relation`。**不需要拦截写入，也不需要跑整条 pipeline。**
+
+两点实现须知：
+
+1. **必须走引擎的 loop 线程**（`engine._run(coro)`）。引擎禁止从自己的线程驱动，
+   这是既有约束。
+2. **探查时观察到缓存写入告警**：`Cannot record cache references on missing chunk`。
+   原因是探测脚本只构造了内存里的 chunk dict、没有先把切片写进 `text_chunks` 存储。
+   适配器里真正的实现应当先把切片登记到 `text_chunks`（`_process_extract_entities`
+   的调用方在 stage 1 就是这么做的），否则每次抽取都会重跑 LLM。
+
+**写库（3/4）仍需单独实现**：`write_graph` 可以用 LightRAG 的 `_merge_nodes_and_edges`，
+也可以直接走 `graphs()` 端口；`write_vectors` 同理走 `vectors()` 端口。这两条不在
+探查范围内，实现时再定。
 
 ## 7. 与现有代码的关系
 

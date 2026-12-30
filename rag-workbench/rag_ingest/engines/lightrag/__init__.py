@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from rag_core.engine_api import (Document, EngineCapabilities, GraphExtraction,
                                  Hit, RAGEngine, RetrievalMode, Slice)
-from rag_ingest.engines.lightrag import extraction, searching
+from rag_ingest.engines.lightrag import extraction, searching, writing
 from rag_ingest.engines.lightrag.chunking import split
 
 
@@ -55,10 +55,12 @@ class LightRAGEngineAdapter(RAGEngine):
         return extraction.extract(document, slices)
 
     def write_vectors(self, document: Document, slices: list[Slice]) -> int:
-        raise NotImplementedError
+        """Embed and write through the storage port, replacing stale rows."""
+        return writing.write_vectors(document, slices)
 
     def write_graph(self, document: Document, extraction: GraphExtraction) -> int:
-        raise NotImplementedError
+        """Write the extraction's nodes and edges through the storage port."""
+        return writing.write_graph(document, extraction)
 
     def search_vectors(self, query: str, *, collection: str,
                        top_k: int) -> list[Hit]:

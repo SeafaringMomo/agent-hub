@@ -18,8 +18,8 @@ from __future__ import annotations
 import logging
 from typing import Callable
 
+from rag_core.config import settings
 from rag_ingest.strategies.base import IndexRequest, IndexResult
-from rag_ingest.strategies.engine_cache import engine_cache
 
 logger = logging.getLogger(__name__)
 
@@ -30,46 +30,76 @@ class LightRAGGraphStrategy:
 
     def index(self, request: IndexRequest,
               progress: Callable[[str, str], None] | None = None) -> IndexResult:
-        from rag_ingest import settings as ingest_settings
-        from rag_ingest.lightrag import ingest as lightrag_ingest
+        """Write the document through the engine contract.
+
+        This used to call LightRAG's own `index_document_lightrag`, which writes
+        `<doc_id>-chunk-NNN` into LightRAG's storages. Retrieval reads the
+        storage ports, which hold `<doc_id>-<index>` — so a document ingested
+        that way was written somewhere nothing looked, and the two halves of the
+        system disagreed without either raising.
+
+        Now the slices are the input: the adapter embeds and writes them, then
+        extracts and writes the graph. The slices come from the split service, so
+        the index holds exactly what the user downloaded.
+        """
+        from rag_core.engine_api import Document, Slice
+        from rag_ingest.engines.lightrag import LightRAGEngineAdapter
 
         def step(key: str, message: str) -> None:
             if progress:
                 progress(key, message)
 
-        targets = request.targets
-        engine = engine_cache().acquire(
-            profile=request.profile,
-            milvus_database=targets.resolved_milvus_database,
-            neo4j_database=targets.resolved_neo4j_database,
-            workspace=targets.resolved_workspace,
-            # The pair this service's own `ingest-model` group resolves to: this
-            # process calls the embedder and builds the LightRAG collection name
-            # `<workspace>_chunks_<model>_<dim>d` from it (D9). The splitter's
-            # and the QA model are other services' choices and must not leak in.
-            model_pair=ingest_settings.ingest_model())
+        slices = [
+            Slice(index=position, content=content,
+                  tokens=None, page=None, section=None)
+            for position, content in enumerate(request.chunks)
+        ]
+        if not slices:
+            raise ValueError("The staged chunk set is empty")
 
-        lightrag_ingest.require_lightrag()
-        result = lightrag_ingest.index_document_lightrag(
-            request.doc_id, request.filename,
-            {"markdown": request.text, "pages": []},
-            chunk_token_size=self._token_size(request),
-            chunk_overlap_token_size=self._token_overlap(request),
-            skip_kg=request.skip_kg,
-            engine=engine,
-            # The semantic splitter's slices are already the download's; register
-            # them by content hash so LightRAG indexes exactly those. The fixed
-            # splitter leaves LightRAG to chunk the text with its own tokenizer.
-            prechunked=list(request.chunks)
-                       if request.manifest.get("chunker") == "llm_semantic" else None,
-            progress=lambda key, message: step(key, "processing"))
+        document = Document(
+            doc_id=request.doc_id, filename=request.filename,
+            collection=self._collection(request),
+            bucket=request.bucket or "",
+            embedding_model=(request.manifest.get("embedding_model")
+                             or settings.embedding_model))
 
-        chunk_count = int(result.get("chunks") or 0)
-        logger.info("LightRAG index written doc_id=%s profile=%s chunks=%d skip_kg=%s",
-                    request.doc_id, request.profile, chunk_count, request.skip_kg)
-        return IndexResult(doc_id=request.doc_id, indexed=True, chunks=chunk_count,
+        adapter = LightRAGEngineAdapter()
+        # One step name, the one the dispatcher closes (`lightrag`). Emitting a
+        # second name here would leave it at `processing` for ever, because
+        # nothing else knows to mark it done.
+        step("lightrag", f"正在为 {len(slices)} 个切片生成向量")
+        written = adapter.write_vectors(document, slices)
+
+        nodes = 0
+        if not request.skip_kg:
+            step("lightrag", f"已写入 {written} 条向量，正在抽取实体与关系")
+            extraction = adapter.extract_graph(document, slices)
+            nodes = adapter.write_graph(document, extraction)
+            step("lightrag", f"抽取到 {len(extraction.entities)} 个实体、"
+                             f"{len(extraction.relations)} 条关系")
+
+        logger.info("Index written doc_id=%s profile=%s chunks=%d nodes=%d "
+                    "skip_kg=%s", request.doc_id, request.profile, written,
+                    nodes, request.skip_kg)
+        return IndexResult(doc_id=request.doc_id, indexed=True, chunks=written,
                            profile=request.profile,
-                           collection=result.get("collection", ""))
+                           collection=document.collection)
+
+    @staticmethod
+    def _collection(request: IndexRequest) -> str:
+        """The collection this document belongs in.
+
+        Resolved the same way the query route resolves it — from the ingest
+        service's own model pair — so a write and the read that follows name the
+        same collection. Two spellings here would repeat the split this change
+        closes.
+        """
+        from rag_core import engines
+        from rag_ingest import settings as ingest_settings
+
+        model_pair = ingest_settings.ingest_model()
+        return engines.lightrag_collection("chunks", model=model_pair[1])
 
     @staticmethod
     def _token_size(request: IndexRequest) -> int:

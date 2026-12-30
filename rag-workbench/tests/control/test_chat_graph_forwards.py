@@ -59,7 +59,14 @@ def test_a_stale_native_engine_still_retrieves_through_lightrag(client, services
     assert body["answer"] == "forwarded answer"
 
 
-def test_lightrag_chat_maps_the_mode_and_widens_the_candidate_pool(client, services) -> None:
+def test_lightrag_chat_forwards_the_mode_and_the_requested_count(client, services) -> None:
+    """The service widens its own candidate pool now.
+
+    The control plane used to send `top_k * 10` because LightRAG's retriever
+    wanted a wider pool than it returned. Retrieval goes through the storage
+    ports today and the adapter does its own widening for the hybrid merge, so
+    forwarding the page's number verbatim is the honest request.
+    """
     body = client.post("/api/chat", json={
         "message": "q?", "engine": "lightrag", "lightrag_mode": "global",
         "top_k": 5}).json()
@@ -68,8 +75,7 @@ def test_lightrag_chat_maps_the_mode_and_widens_the_candidate_pool(client, servi
     assert sent["engine"] == "lightrag"
     assert sent["mode"] == "global"
     assert sent["chunk_top_k"] == 5
-    # The graph retriever is asked for a wider candidate set than it returns.
-    assert sent["top_k"] == 50
+    assert sent["top_k"] == 5
     assert body["engine"] == "lightrag"
     assert body["mode"] == "global"
     assert body["answer"] == "forwarded answer"

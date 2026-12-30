@@ -332,8 +332,52 @@ def delete_document(doc_id: str, *, profile: str = "", milvus_database: str = ""
         except Exception:
             logger.warning("Index deletion failed doc_id=%s profile=%s",
                            doc_id, profile, exc_info=True)
+    # The index lives in the ports now, so LightRAG's own delete clears storages
+    # this build no longer writes. Without this the document's rows stayed in
+    # Milvus and its entities in Neo4j — gone from the page, still retrievable.
+    _remove_indexed_rows(doc_id)
     _remove_archived_objects(doc_id)
     staging.remove_document(doc_id)
+
+
+def _remove_indexed_rows(doc_id: str) -> None:
+    """Drop what the adapter wrote for `doc_id`, through the ports.
+
+    The vector rows go first, by document: `delete_document` addresses them by
+    id and does not need to know which entities were extracted.
+
+    The graph is the gap. `GraphPort` has no "entities whose `source_id` is this
+    document" query — `whole_graph()` pages with a limit, so on a large graph a
+    sweep would silently stop short and leave orphans while reporting success.
+    Rather than guess, this removes nothing from the graph and says so; the node
+    is left with its `source_id` intact so a future port-level delete can find
+    them. Reported to the store as a missing capability.
+    """
+    from rag_core import engines
+    from rag_storage.runtime import runtime
+
+    try:
+        vectors = runtime().vectors()
+    except Exception:
+        logger.warning("Vector store unavailable; skipping row removal doc_id=%s",
+                       doc_id, exc_info=True)
+    else:
+        from rag_ingest import settings as ingest_settings
+
+        model_pair = ingest_settings.ingest_model()
+        collection = engines.lightrag_collection("chunks", model=model_pair[1])
+        try:
+            vectors.delete_document(collection, doc_id)
+            logger.info("Removed vector rows doc_id=%s collection=%s",
+                        doc_id, collection)
+        except Exception:
+            logger.warning("Vector row removal failed doc_id=%s collection=%s",
+                           doc_id, collection, exc_info=True)
+
+    logger.warning(
+        "Graph entities for doc_id=%s were left in place: GraphPort has no "
+        "delete-by-source_id, and whole_graph() pages with a limit so a sweep "
+        "could stop short. See the store feedback doc.", doc_id)
 
 
 def _remove_archived_objects(doc_id: str) -> None:

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import uuid
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
@@ -313,12 +314,12 @@ def delete_document(doc_id: str):
 
 @router.post("/v1/query")
 def query(req: QueryRequest):
-    """The chat page's answer, against this process's graph index.
+    """The chat page's answer: retrieve through the engine, compose here.
 
-    LightRAG is the only retrieval engine, so this always answers through the
-    graph (`answer_with_sources`): sources and entities come back together, and
-    the response carries `model` and `usage` so the control plane's `/api/chat`
-    can forward it unchanged.
+    The engine contract has no "answer" method on purpose — retrieval is what an
+    engine does, and turning slices into prose is orchestration that every
+    engine's hits feed identically. Keeping the split is what lets the answer
+    path survive an engine swap.
 
     The model call is attributed to the `chat` domain: the chat page's cost is
     this process's to record now, and without the scope the row would land in
@@ -327,22 +328,115 @@ def query(req: QueryRequest):
     from rag_core import usage_scope
 
     with usage_scope.scoped(usage_scope.DOMAIN_CHAT):
-        return _lightrag_query(req)
+        return _answer_query(req)
 
 
-def _lightrag_query(req: QueryRequest) -> dict:
-    from rag_ingest.lightrag import engine as lightrag_engine
+# The legacy spellings an older client may still send. Kept as a mapping rather
+# than refused: a working page that happens to send `mix` should keep working.
+_LEGACY_MODES = {"mix": "hybrid", "local": "graph", "global": "graph",
+                 "hybrid": "hybrid", "naive": "vector"}
 
-    engine = lightrag_engine.get_engine()
-    result = engine.answer_with_sources(
-        req.message, mode=req.mode,
-        top_k=req.top_k if req.top_k is not None else 60,
-        chunk_top_k=req.chunk_top_k if req.chunk_top_k is not None else 20,
-        conversation_history=list(req.conversation_history or []))
-    binding = engine.binding
-    return {**result,
-            "model": binding.chat_model,
-            "embedding_model": binding.embedding_model}
+
+_ENGINES = None
+_ENGINES_LOCK = threading.Lock()
+
+
+def _engines():
+    """The process's registry and router, built once.
+
+    Built once because the adapter is stateless but the *engine* behind it is
+    not: constructing per request would re-resolve the model pair and the
+    workspace on every query for no benefit.
+    """
+    global _ENGINES
+    if _ENGINES is None:
+        with _ENGINES_LOCK:
+            if _ENGINES is None:
+                from rag_ingest.engines import EngineRegistry, EngineRouter
+                from rag_ingest.engines.lightrag import LightRAGEngineAdapter
+
+                registry = EngineRegistry()
+                registry.register(LightRAGEngineAdapter())
+                _ENGINES = EngineRouter(registry,
+                                        document_engine=lambda _doc: "")
+    return _ENGINES
+
+
+def _query_engine(req: QueryRequest):
+    """The engine, collection and workspace this request should read.
+
+    The router decides *which* engine; with one installed it is always the same
+    adapter. The collection and workspace come back alongside so the route does
+    not re-derive names the engine already knows.
+    """
+    from rag_core import engines
+    from rag_ingest import settings as ingest_settings
+
+    model_pair = ingest_settings.ingest_model()
+    return (_engines().for_query(engine=req.engine or None),
+            engines.lightrag_collection("chunks", model=model_pair[1]),
+            engines.lightrag_workspace() or "")
+
+
+def _resolve_mode(value: str) -> "RetrievalMode":
+    """A contract mode from whatever the caller sent.
+
+    `mix`/`local`/`global`/`naive` are LightRAG's old spellings; they still map
+    onto the three contract values so a page built before the change keeps
+    working. Anything else is the caller's mistake and becomes a 422.
+    """
+    from rag_core.engine_api import RetrievalMode
+
+    raw = (value or "").strip().lower()
+    raw = _LEGACY_MODES.get(raw, raw)
+    try:
+        return RetrievalMode(raw)
+    except ValueError:
+        raise HTTPException(
+            422, f"unknown retrieval mode {value!r}; expected one of "
+                 f"{', '.join(item.value for item in RetrievalMode)}") from None
+
+
+_NO_HITS = "知识库中还没有可用的相关内容，请先上传并处理文档。"
+
+
+def _answer_query(req: QueryRequest) -> dict:
+    """Retrieve, then let the model answer over what came back.
+
+    An empty retrieval answers without a model call: there is nothing to ground
+    on, and asking anyway invites an invented answer that then cites nothing.
+    """
+    from rag_core.model_registry import registry
+    from rag_ingest import settings as ingest_settings
+
+    engine, collection, workspace = _query_engine(req)
+    hits = engine.search_hybrid(
+        req.message, collection=collection, workspace=workspace,
+        mode=_resolve_mode(req.mode),
+        top_k=req.chunk_top_k if req.chunk_top_k is not None else (req.top_k or 20))
+
+    chat_model, embedding_model = ingest_settings.ingest_model()
+    sources = [{"chunk_id": hit.chunk_id, "score": hit.score,
+                "doc_id": hit.doc_id, "doc_name": hit.doc_name,
+                "content": hit.content, "chunk_index": hit.chunk_index}
+               for hit in hits]
+    if not hits:
+        return {"answer": _NO_HITS, "sources": [], "entities": [],
+                "model": chat_model, "embedding_model": embedding_model}
+
+    context = "\n\n".join(f"[{index + 1}] {hit.content}"
+                           for index, hit in enumerate(hits))
+    messages = [
+        {"role": "system",
+         "content": "只依据给出的资料回答；资料不足时说不知道，不要编造。"},
+        *[{"role": item.get("role", "user"), "content": str(item.get("content", ""))}
+          for item in (req.conversation_history or [])],
+        {"role": "user", "content": f"资料：\n{context}\n\n问题：{req.message}"},
+    ]
+    reply = registry.chat(chat_model, messages)
+    return {"answer": getattr(reply, "content", "") or "",
+            "sources": sources, "entities": [],
+            "model": chat_model, "embedding_model": embedding_model}
 
 
 def _graph_port(workspace: str = ""):

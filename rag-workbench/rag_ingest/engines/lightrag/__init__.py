@@ -70,7 +70,8 @@ class LightRAGEngineAdapter(RAGEngine):
         workspace and the embedding model at construction. The parameter exists
         because an engine that can hold several collections needs it.
         """
-        return searching.search(query, mode=RetrievalMode.VECTOR, top_k=top_k)
+        return searching.search(query, collection=collection, workspace="",
+                                mode=RetrievalMode.VECTOR, top_k=top_k)
 
     def search_hybrid(self, query: str, *, collection: str, workspace: str,
                       mode: RetrievalMode, top_k: int) -> list[Hit]:
@@ -80,4 +81,5 @@ class LightRAGEngineAdapter(RAGEngine):
         engine is already bound to one namespace, and rebinding it in place
         would let two concurrent requests read each other's.
         """
-        return searching.search(query, mode=mode, top_k=top_k)
+        return searching.search(query, collection=collection,
+                                workspace=workspace, mode=mode, top_k=top_k)

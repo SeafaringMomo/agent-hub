@@ -8,12 +8,11 @@ contract** (`rag_core/engine_api.py`): six methods each doing one thing —
 `chunk`, `extract_graph` (pure: writes nothing), `write_vectors`, `write_graph`,
 `search_vectors`, `search_hybrid` — and an engine is one adapter behind them.
 **LightRAG** is the only adapter registered today
-(`rag_ingest/engines/lightrag/`). The contract is what the query path already
-uses: retrieval asks the router for an engine and the adapter answers through
-the storage ports below. Writing is the part still moving: the ingest strategy
-drives LightRAG's own `ainsert`, and the adapter's two write methods exist and
-are tested but are not yet that path's caller (see *Writes and reads are the
-adapter's, but the write half is not wired yet*).
+(`rag_ingest/engines/lightrag/`). Both halves go through it: `/v1/query` asks
+the router for an engine and calls `search_hybrid`, and the `lightrag-graph`
+ingest strategy calls `write_vectors` → `extract_graph` → `write_graph`. Every
+one of those reaches the storage ports below, so LightRAG supplies tokenisation
+and entity extraction and nothing else.
 The workbench's older chunk store (character chunker → embed → `MILVUS_COLLECTION`)
 was retired: it duplicated a write LightRAG already makes, and the two disagreed
 about which storage switches they honoured.
@@ -225,23 +224,18 @@ comparable, so a merged ranking would be a guess — and the router refuses with
 translation — the event-loop hop (`_run`), the mode mapping, the
 collection/workspace resolution — so nothing above it imports LightRAG.
 
-**Writes and reads are the adapter's, but the write half is not wired yet — know
-which half you are reading.** The adapter's `search_vectors` / `search_hybrid`
-**do** go through the storage ports (`rag_storage/ports/`), so retrieval reads
-whatever the ports hold and does not depend on LightRAG's own KV. The adapter's
-`write_vectors` / `write_graph` also write through the ports and are covered by
-`tests/ingest/test_engine_adapter_write.py`. But the production ingest path does
-not call them: the `lightrag-graph` strategy still runs
-`index_document_lightrag` → `LightRAGEngine.insert` → `rag.ainsert`, which writes
-LightRAG's **own** `MilvusVectorDBStorage` / `Neo4JStorage`. So today a document is
-indexed by LightRAG's SDK storages, and the port-layer read path is the contract
-retrieval is built on. The reason the adapter's write methods exist is that the
-two writers use two id schemes in the same collection — the port derives
-`<doc_id>-<index>`, LightRAG uses `<doc_id>-chunk-<NNN>` — and a read that missed
-one would look like an empty index rather than a mismatch. Switching the strategy
-onto the adapter leaves one scheme and makes LightRAG only an extractor and a
-tokenizer. Until then do not describe the index write as "through the ports" —
-verify the caller before repeating it.
+**Writes and reads are both the adapter's, both through the ports.** Retrieval
+calls `search_vectors` / `search_hybrid`; the ingest strategy calls
+`write_vectors` → `extract_graph` → `write_graph`. All of them reach
+`rag_storage/ports/`, so the index lives where the ports put it and LightRAG's
+own KV is not consulted by either half.
+
+One id scheme, deliberately. The port derives `<doc_id>-<index>`; LightRAG's own
+`ainsert` uses `<doc_id>-chunk-<NNN>`. Both writing to one collection would let a
+read that missed look like an empty index rather than a mismatch — which is
+exactly the failure that existed between the two halves landing, and the reason
+`tests/ingest/test_ingest_through_adapter.py` writes through the strategy and
+reads back through the adapter instead of testing the methods one at a time.
 
 **LightRAG's own storages are still the SDK ones.** `LIGHTRAG_VECTOR_STORAGE` /
 `LIGHTRAG_GRAPH_STORAGE` select `MilvusVectorDBStorage` / `Neo4JStorage`, so
@@ -477,21 +471,25 @@ if they share a backing file, and refusing that is the
 a read builds a second instance. Never construct a `LightRAGEngine` outside the
 cache.
 
-**Pre-chunked inserts go through LightRAG's `C` strategy.** The slices are
-registered by a content hash of their text and returned from `chunking_func` only
-for that insert, so the index holds exactly the downloaded slices and a concurrent
-document cannot receive them. Do not use `ainsert_custom_chunks` — it hardcodes
-`file_path="unknown_source"` and breaks citations.
+**Pre-chunked inserts (legacy path).** `LightRAGEngine.insert` can hand LightRAG
+its own slices through the `C` strategy, registered by a content hash so a
+concurrent document cannot receive them; `ainsert_custom_chunks` must not be
+used, because it hardcodes `file_path="unknown_source"` and breaks citations.
+
+Nothing on the workbench's ingest path uses this any more — the adapter writes
+`request.chunks` directly and never asks LightRAG to split. It is kept because
+`LightRAGEngine.insert` is still reachable and its `C` handling is what makes the
+downloaded slices and the index identical there too.
 
 **LightRAG is asynchronous, the service layer is synchronous.** `LightRAGEngine`
 owns one event-loop thread and submits coroutines to it with
 `run_coroutine_threadsafe`. Never drive an engine from its own loop thread — the
 guard raises instead of deadlocking.
 
-**One LightRAG instance, one pool.** The write path (`ainsert`) and the adapter's
-`extract_graph` must reach the *same* instance: its working directory holds the
+**One LightRAG instance, one pool.** Only extraction reaches it now — the adapter's
+`extract_graph` — but that instance still matters: its working directory holds the
 document/entity KV shards and its storages are bound to the resolved Milvus
-database and workspace. `rag_ingest.ingest` owns the pool,
+database and workspace, so a second instance would see a different state. `rag_ingest.ingest` owns the pool,
 `rag_ingest/lightrag/engine.get_engine()` delegates to `ingest.query_engine()`, and
 `extraction._engine()` goes through `get_engine()`; never construct a
 `LightRAGEngine` outside the pool. Retrieval is the exception now: `search_*` reads

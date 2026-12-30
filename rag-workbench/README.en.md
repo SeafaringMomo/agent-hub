@@ -1,8 +1,12 @@
 # rag-workbench — a document split and ingest workbench
 
 A single-user RAG workbench that keeps parsing, splitting, indexing and
-question answering as separate, individually repeatable steps. Indexing and
-retrieval both run on **LightRAG**, the graph-capable engine.
+question answering as separate, individually repeatable steps. Behind indexing
+and retrieval sits a **pluggable engine contract** (`rag_core/engine_api.py`):
+six methods, each doing one thing, and an engine is one adapter behind them.
+**LightRAG** is the only adapter registered today; it supplies tokenisation and
+entity extraction only, while the vectors and the graph are read and written
+through `rag_storage`'s storage ports.
 
 > Version `v0.2.0`. 中文文档: [README.md](README.md)
 
@@ -30,7 +34,8 @@ writes. The steps are partitioned accordingly:
   per document.
 - **A single storage selection point.** Business code references ports and
   never the backend; switching the storage path requires one environment
-  variable.
+  variable. The index write and retrieval both go through those ports too (see
+  §3), so the engine splits and extracts but never connects to a store itself.
 - **Three frontends, each built and deployed on its own.** The control plane
   hosts the base shell; the split and ingest pages are served by their own
   services, so they remain complete pages with the control plane down.
@@ -49,10 +54,10 @@ writes no `qa.jsonl` and ships a `README.txt` explaining why), optional MinerU
 parsing. One of `rag-split`'s two tabs, beside Conversion |
 | Ingest | Select staged documents, toggle MinIO / Milvus / Neo4j independently, choose bucket / Milvus database / workspace; per-document progress and errors. Served by `rag-ingest` |
 | Knowledge graph | Entities by degree, fuzzy search, click-to-expand subgraph; force-directed canvas (sigma + graphology) |
-| Q&A | Markdown rendering, multi-turn history, collapsible sources and entities, selectable retrieval mode (mix / local / global / hybrid / naive) |
+| Q&A | Markdown rendering, multi-turn history, collapsible sources, three neutral retrieval modes (vector / graph / hybrid). The old five spellings still resolve, but `local` and `global` both land on the graph mode |
 | Conversion | Batch MinerU conversion to a unified JSON schema + Markdown, downloadable as ZIP; artifacts are local first, optionally mirrored to MinIO |
 | Token usage | Calls and tokens per model, counted per domain (split / ingest / chat) |
-| Settings | Split's five groups (chunking, AI chunking, Q&A, MinerU, split model) are edited on the split page; the ingest page presents only its model group (chat + embedding) — the `ingest` defaults group and the `engine` field stay on the backend but are not shown, and `engine` has exactly one valid value, `lightrag`. The control plane keeps only the model picker and the storage endpoints |
+| Settings | Split's five groups (chunking, AI chunking, Q&A, MinerU, split model) are edited on the split page; the ingest page presents only its model group (chat + embedding) — the `ingest` defaults group and the `engine` field stay on the backend but are not shown, and only `lightrag` is a registered engine today. The control plane keeps only the model picker and the storage endpoints |
 
 **Chunkers**
 
@@ -69,17 +74,22 @@ parsing. One of `rag-split`'s two tabs, beside Conversion |
 | MinIO | Milvus | Neo4j | profile | Result |
 | :-: | :-: | :-: | --- | --- |
 | ✓ | ✓ | ✓ | `full` | original + vectors + graph |
-| ✓ | ✓ | | `vectors` | original + vectors, entity extraction skipped |
-| ✓ | | ✓ | `graph` | original + graph, not vector-searchable |
+| ✓ | ✓ | | `full` | original + vectors + graph (the graph is written too, with a warning) |
+| ✓ | | ✓ | `full` | original + vectors + graph (vectors written too, with a warning) |
 | ✓ | | | `archive` | archive only, no index |
 | | ✓ | ✓ | `full` | same, without copying the original |
-| | ✓ | | `vectors` | same |
-| | | ✓ | `graph` | same |
+| | ✓ | | `full` | same, with a warning |
+| | | ✓ | `full` | same, with a warning |
 | | | | — | rejected (422) |
 
-Ticking Neo4j calls the LLM once per chunk for entity extraction, an order of
-magnitude more expensive than vectors alone. Appropriate for documents where
-graph retrieval is worth the cost; not for bulk loading.
+There are only two profiles: any selection with Milvus or Neo4j is `full` (one
+complete write through the engine contract — vectors + graph), and MinIO alone
+is `archive`. A single-side selection is still written as `full`, with a warning
+naming the other store it also touches — chunking and extraction happen once;
+rewriting vectors and graph independently is a path the contract offers, not a
+switch this ingest exposes. Ticking Neo4j calls the LLM once per chunk for entity
+extraction, an order of magnitude more expensive than vectors alone. Appropriate
+for documents where graph retrieval is worth the cost; not for bulk loading.
 
 ## 3. Architecture
 
@@ -95,7 +105,7 @@ graph retrieval is worth the cost; not for bulk loading.
    │  :8101 ─►  ┌──────────────▼─────┐   ┌────────▼─────────────────┐
    └── :8102 ─►│ rag-split          │   │ rag-ingest               │
                │ webui/split        │   │ webui/ingest             │
-               │ parse / split / QA │   │ strategies / LightRAG pool│
+               │ parse / split / QA │   │ engine registry / adapter│
                │ / conversion       │   │ data/ingest.sqlite3      │
                │ data/split.sqlite3 │   │ data/lightrag/           │
                │ data/staging/<id>/ │   │                          │
@@ -143,30 +153,85 @@ rag_core      -> none
 - Every write records a row through `rag_storage/audit/storage_ops.py`, keeping
   the direct path comparable with the gateway's own audit log.
 
+**Engine contract and its one adapter** (contract in `rag_core/engine_api.py`,
+adapter in `rag_ingest/engines/lightrag/`)
+
+The contract is six methods that each do one thing — `chunk` (text in, slices
+out), `extract_graph` (slices in, entities and relations out, **writes
+nothing**), `write_vectors`, `write_graph`, `search_vectors`, `search_hybrid` —
+plus a neutral `RetrievalMode` (`vector` / `graph` / `hybrid`) and `Hit`.
+Keeping extraction pure is deliberate: the caller can extract once and write
+twice, or rebuild only the vectors, without paying for the LLM again.
+`rag_ingest/engines/__init__.py` holds an `EngineRegistry` (a name → engine map)
+and an `EngineRouter`: a named engine wins, else the engine that indexed the
+documents, else the deployment default; a query **may not span two engines** (a
+vector score and a graph score are not comparable), and the router refuses
+rather than guesses. Only LightRAG is registered today, so adding an engine is a
+new adapter package plus one `register()` call.
+
+The LightRAG adapter hands `chunk` to LightRAG's token chunker and
+`extract_graph` to LightRAG's `_process_extract_entities`, while
+`write_vectors` / `write_graph` / `search_vectors` / `search_hybrid` **all go
+through `rag_storage`'s storage ports**. In other words, the index (chunk
+vectors in Milvus, entities and relations in Neo4j) is written by the adapter
+through the ports and read back through the ports, and LightRAG supplies only
+tokenisation and extraction. Letting LightRAG write would put two id schemes in
+one collection — the port derives `<doc_id>-<index>`, LightRAG's own `ainsert`
+uses `<doc_id>-chunk-<NNN>` — and a read that missed would look like an empty
+index rather than a mismatch. `tests/ingest/test_ingest_through_adapter.py`
+therefore writes through the strategy and reads back through the adapter,
+asserting that a just-ingested document is findable.
+
 **Storage map** (defined once, in `rag_core/engines.py`):
 
 | Chunking | MinIO | Milvus | Graph |
 | --- | --- | --- | --- |
-| LightRAG token chunker | `MINIO_BUCKET_LIGHTRAG` | `<workspace>_chunks_<model>_<dim>d` etc. | Neo4j, label `<workspace>` |
+| LightRAG token chunker | `MINIO_BUCKET_LIGHTRAG` | `<workspace>_chunks_<model>_<dim>d` | Neo4j, label `<workspace>` (node/edge `source_id` points at the document) |
 
-LightRAG is the only retrieval engine. The workbench's own character chunker and
-`MILVUS_COLLECTION` were removed: that path duplicated a write LightRAG already
-makes, and the two disagreed about which storage switches they honoured.
-`CHUNK_SIZE` / `CHUNK_OVERLAP` survive for old configuration only and have no
-caller. A stale caller that still sends `native` is mapped onto `lightrag` by
-`normalize_engine()` rather than refused — the storage it named no longer
-exists, and failing the request would only leave the caller stuck.
+LightRAG is the only adapter registered today. The workbench's own character
+chunker and `MILVUS_COLLECTION` were removed: that path duplicated a write that
+already existed, and the two disagreed about which storage switches they
+honoured. `CHUNK_SIZE` / `CHUNK_OVERLAP` survive for old configuration only
+and have no caller. A stale caller that still sends `native` is mapped onto
+`lightrag` rather than refused — the storage it named no longer exists, and
+failing the request would only leave the caller stuck.
 
-`/v1/query` therefore has no engine branch: it always answers through LightRAG,
-and `QueryRequest.engine` already defaults to `"lightrag"`.
+**`/v1/query` goes through the router; the answer is composed in the service.**
+The route asks `EngineRouter` for the engine named by `QueryRequest.engine`
+(defaulting to `lightrag`), calls `search_hybrid` for the hits, and then
+`rag-ingest` writes the prompt and calls the model itself — the contract has
+deliberately **no** "generate an answer" method, because turning slices into
+prose is orchestration every engine's hits feed identically, and keeping it in
+the service is what lets an engine swap leave the answer path alone. An empty
+retrieval answers 「知识库中还没有可用的相关内容」 **without a model call**:
+there is nothing to ground on, and asking anyway invites an invented answer that
+cites nothing. The three modes mean:
 
-**One LightRAG engine, and only in `rag-ingest`.** Its working directory holds
-the document/entity KV shards and its storages are bound to the resolved Milvus
-database and workspace, so writes and reads must reach the same instance — and
-that instance lives only in the ingest service. The control plane's `/api/chat`,
-`/api/graph/*` and `/api/lightrag/status` forward over `/v1`; they never build
-an engine. `rag_ingest.strategies.engine_cache` owns the pool and construction is
-serialised because LightRAG reads environment variables while building storages.
+- **vector** — embed the query, take the nearest chunks, no graph read;
+- **graph** — match entities by name/description, fold those names into the
+  query, then search vectors;
+- **hybrid** — run both and merge by reciprocal rank (RRF).
+
+**Two degradations, stated plainly.** First, the graph mode is **weaker than**
+LightRAG's `local`: `local` follows entity→chunk links, and the port's
+`VectorRow` carries no such link, so this mode only widens the query with the
+matched entity names and then searches vectors; adding the link means a new
+column on `VectorRow`, which is a contract change not made here. Second, the
+answer prompt is now this service's own, so the prose may read differently from
+LightRAG's `mix`. The old spellings a page may still send (`mix`, `local`,
+`global`, `hybrid`, `naive`) map onto the three (`local` and `global` both to
+graph); anything else is a 422, not a 500.
+
+**One LightRAG instance, and only in `rag-ingest`.** Extraction (the adapter's
+`extract_graph`) needs that instance: its working directory holds the
+document/entity KV shards and its storages are bound to the resolved Milvus
+database and workspace, so a second instance would see a different state — and
+that instance lives only in the ingest service. The control plane's
+`/api/chat`, `/api/graph/*` and `/api/lightrag/status` forward over `/v1`; they
+never build an engine. `rag_ingest.strategies.engine_cache` owns the pool and
+construction is serialised because LightRAG reads environment variables while
+building storages. Retrieval is the exception: `search_*` reads the storage
+ports and never touches this instance, so a query needs no working directory.
 
 ## 4. Stack
 
@@ -177,7 +242,7 @@ serialised because LightRAG reads environment variables while building storages.
 | Models | any OpenAI-compatible endpoint (`AI_BASE_URL`); chat and embedding both go through `rag_core/model_registry` |
 | Parsing | MinerU (remote, optional); MarkItDown fallback |
 | Storage | Milvus, MinIO, Neo4j (optional) |
-| Retrieval | [LightRAG](https://github.com/HKUDS/LightRAG) (trimmed copy vendored, MIT) |
+| Retrieval | a pluggable engine contract (`rag_core/engine_api.py`); [LightRAG](https://github.com/HKUDS/LightRAG) is the only adapter (trimmed copy vendored, MIT), supplying chunking and extraction |
 | Gateway | [rag-store](https://github.com/) — separate repo, called over HTTP `/v1`, never imported |
 | Local state | SQLite (usage ledger, job progress, settings overrides, storage audit), one file per process |
 | Tests | pytest, vitest |
@@ -326,10 +391,10 @@ Existing access/refresh tokens usually survive a certificate rotation; if the
 gateway's OAuth data was reset too, re-run the authorization step below.
 
 **Why three processes.** Splitting stays available with every store down
-(everything outside conversions touches none), and the LightRAG engine has
-exactly one owner (`rag-ingest`); the control plane holds no engine and imports
-neither plane. All three must use the same LightRAG and tiktoken, or the
-downloaded slices and the indexed slices disagree at their boundaries.
+(everything outside conversions touches none), and the engine has exactly one
+owner (`rag-ingest`); the control plane holds no engine and imports neither
+plane. All three must use the same LightRAG and tiktoken, or the downloaded
+slices and the indexed slices disagree at their boundaries.
 
 `/api/jobs` merges both services' ledgers with this process's own; when a
 service is down the rest is still returned, with the missing one named in
@@ -337,12 +402,14 @@ service is down the rest is still returned, with the missing one named in
 `/api/health` gives each service its own row, probed with a short timeout of
 its own rather than the 30-minute ingest call timeout.
 
-**LightRAG's vectors and graph still go straight to Milvus / Neo4j**
-(`LIGHTRAG_VECTOR_STORAGE` / `LIGHTRAG_GRAPH_STORAGE`). The gateway capabilities
-needed to move them behind rag-store's `/v1` — per-collection custom columns,
-delete-rows-by-filter, vectors on read-back, batch node/edge reads — do not exist
-yet; the live record is in the rag-store repository's
-RAG-WORKBENCH-API-FEEDBACK.md.
+**The index is read and written through the storage ports, with no separate
+engine-to-database path.** The adapter's write touches only the slices the split
+service produced: it embeds and writes them to the vector port, then extracts
+and writes the graph to the graph port. So with `STORAGE_BACKEND=store`, vectors
+and graph pass through rag-store's `/v1` like objects and are recorded in the
+gateway's audit; `direct` uses the SDKs. LightRAG's internal storages
+(`LIGHTRAG_VECTOR_STORAGE` / `LIGHTRAG_GRAPH_STORAGE`) remain the SDK ones, but
+only the adapter's extraction uses them — they do not write the index.
 
 **With rag-store in oauth mode**, authorize once (device code, approved in a
 browser — no callback server needed). This repository owns that command:
@@ -405,13 +472,13 @@ Settings follow the page that owns them: the split page's five groups (chunking,
 AI chunking, Q&A, MinerU, split model) are written to the split service's
 `/v1/settings/<group>`, the ingest page's model group (`ingest-model`: chat and
 embedding) to the ingest service's; the `ingest` defaults and `engine` stay in
-the backend table but are not shown. `engine` is still read and validated, but
-`lightrag` is its only valid value (a legacy `native` maps onto it), and the
-per-job target switches always decide which stores a write touches — the same
-holds for `DEFAULT_ENGINE`, which only feeds that normalisation. A change takes
-effect immediately and does not modify `.env`; deleting a group restores the
-defaults. The control plane's settings page keeps only the model picker and the
-storage endpoints.
+the backend table but are not shown. `engine` is still read and validated; only
+`lightrag` is registered (a legacy `native` maps onto it), so every accepted
+value resolves to it, and the per-job target switches decide which stores a
+write touches (see §2) — the same holds for `DEFAULT_ENGINE`, which only feeds
+that normalisation. A change takes effect immediately and does not modify
+`.env`; deleting a group restores the defaults. The control plane's settings
+page keeps only the model picker and the storage endpoints.
 
 ## 7. Data egress
 
@@ -427,8 +494,10 @@ Summary:
 - Model endpoints receive **source fragments** (AI-split windows, Q&A slices,
   graph-extraction slices).
 - MinerU receives **the whole original file**.
-- The gateway receives split artifacts and vectors; **LightRAG's vectors and
-  graph do not pass through the gateway** and connect to the databases directly.
+- The gateway receives split artifacts, vectors and graph; the index write and
+  retrieval both go through the storage ports, and `STORAGE_BACKEND` decides
+  whether that is the gateway or the databases directly, so "the engine connects
+  to its own store" is no longer a separate path.
 - Objects above the inline ceiling are read through a presigned URL, so the
   bytes transfer between this process and MinIO outside the gateway's audit; the
   workbench records its own `storage_ops` row.
@@ -445,7 +514,8 @@ rag_core/                contracts and the storage-free shared layer (imports no
   usage_scope.py         the Token-domain ContextVar
   runtime_settings.py    knob resolution: app_settings > .env
   model_registry.py      model list, calls and accounting
-  engines.py             engine -> storage names (lightrag only)
+  engine_api.py          the RAG engine contract: six methods, the neutral data classes
+  engines.py             engine -> storage names (the name map, not the registry)
   object_keys.py         object-key naming
   lightrag_runtime.py    loads the vendored LightRAG tree
   shared/                settings (RunSettings snapshot), chunks, staging
@@ -474,7 +544,9 @@ rag_ingest/              the ingest service (:8102)
   app.py __main__.py     FastAPI assembly + `python -m rag_ingest`
   routes.py              /v1 documents, jobs, targets, query, graph, settings, usage
   ingest.py  jobs.py  prefetch.py  settings.py
-  strategies/            protocol + registry, lightrag_graph, engine_cache
+  engines/               registry + router (EngineRegistry / EngineRouter)
+    lightrag/            the only adapter: six methods, chunking, extraction, writing, searching
+  strategies/            protocol + registry, lightrag_graph (writes via the adapter), engine_cache
   lightrag/              bridge, engine, ingest
 rag_workbench/           the control plane (same name, smaller contents)
   api/app.py             assembly + base SPA
@@ -546,19 +618,23 @@ and commit messages in English.
   `data/conversions/<id>/`; `SPLIT_MINIO_ENABLED=true` mirrors them to MinIO.
 - Request logs record path, status and duration — never keys, prompt text or
   document content.
-- Documents ingested as `graph` or `archive` are not vector-searchable; a `graph`
-  document's slices are still reachable through the graph.
+- Documents ingested as `archive` are not indexed or searchable; a single-side
+  `full` selection still writes both vectors and graph.
 - Splitting and ingest are separate processes, each hosting its own frontend.
   The control plane starts them by default; with `AUTO_START_SERVICES` off and
   nothing started by hand, its split/ingest pages show "service not running"
   with a direct link, while `:8101` / `:8102` are reachable on their own.
+- The graph retrieval mode is **weaker than** LightRAG's `local`: the port's
+  vector rows carry no entity→chunk link, so graph mode only widens the query
+  with matched entity names and then searches vectors (see §3). Adding the link
+  means a new `VectorRow` column — a contract change not made here.
+- The answer is composed by the service with its own prompt, so the prose may
+  read differently from LightRAG's `mix`; the response's `entities` is currently
+  always empty, and sources come only from `sources`.
 - Stopping the control plane stops the idle services it started; one with jobs
   in flight is left to finish (the next control plane finds it as external).
   Processes started elsewhere are left alone. The buttons do not reach another
   host, and cannot pause a service's internal queue.
-- LightRAG's vectors and graph still go straight to Milvus / Neo4j: the gateway
-  has no custom columns, delete-rows-by-filter, vectors on read-back or batch
-  node/edge reads yet (see the rag-store repository's RAG-WORKBENCH-API-FEEDBACK.md).
 
 ## 11. Further reading
 

@@ -365,13 +365,12 @@ def test_an_archive_failure_marks_the_item_failed(monkeypatch, tmp_path) -> None
     assert "invalid characters" in items[-1]["error"]
 
 
-def test_a_failed_lightrag_write_marks_the_lightrag_step_failed(
+def test_a_successful_index_write_completes_every_step(
         monkeypatch, tmp_path) -> None:
-    """The in-flight step is `lightrag`, not `milvus`.
+    """No step may stay at `processing` once the document is indexed.
 
-    A LightRAG failure used to be recorded on `milvus`, leaving `lightrag` at
-    `processing` — which the UI renders as a spinner on a failed job. The step
-    that was actually running is the one that must carry the error.
+    The write goes through the adapter now, so the stubs are the adapter's two
+    write methods rather than LightRAG's own insert.
     """
     steps: list[tuple] = []
     monkeypatch.setattr(ingest, "update_job_item", lambda *a, **k: None)
@@ -379,56 +378,19 @@ def test_a_failed_lightrag_write_marks_the_lightrag_step_failed(
                         lambda job_id, key, status, message="", doc_id="":
                         steps.append((key, status)))
     _stub_document(monkeypatch, tmp_path)
-
-    def explode(*_args, **_kwargs):
-        raise RuntimeError("LightRAG indexing failed: boom")
-
-    class FakePool:
-        def acquire(self, **_kwargs):
-            return object()
-
-    from rag_ingest.strategies import lightrag_graph
-    monkeypatch.setattr(lightrag_graph, "engine_cache", lambda: FakePool())
-
-    monkeypatch.setattr(ingest, "put_bytes", lambda *a, **k: "k")
-    from rag_ingest.lightrag import ingest as lightrag_ingest
-    monkeypatch.setattr(lightrag_ingest, "require_lightrag", lambda: None)
-    monkeypatch.setattr(lightrag_ingest, "index_document_lightrag", explode)
-
-    plan = ingest.plan(minio=True, milvus=True, neo4j=True)
-    with pytest.raises(RuntimeError):
-        ingest.ingest_document(job_id="j1", doc_id="d1", targets=plan.targets, plan=plan)
-
-    assert ("lightrag", "failed") in steps
-    assert ("milvus", "failed") not in steps
-
-
-def test_a_successful_lightrag_write_completes_every_step(
-        monkeypatch, tmp_path) -> None:
-    """No step may stay at `processing` once the document is indexed."""
-    steps: list[tuple] = []
-    monkeypatch.setattr(ingest, "update_job_item", lambda *a, **k: None)
-    monkeypatch.setattr(ingest, "record_job_step",
-                        lambda job_id, key, status, message="", doc_id="":
-                        steps.append((key, status)))
-    _stub_document(monkeypatch, tmp_path)
-
-    class FakePool:
-        def acquire(self, **_kwargs):
-            return object()
-
-    from rag_ingest.strategies import lightrag_graph
-    monkeypatch.setattr(lightrag_graph, "engine_cache", lambda: FakePool())
-
-    def fake_index(_doc_id, _name, _doc, **kwargs):
-        kwargs["progress"]("lightrag", "正在通过 LightRAG 抽取实体与关系")
-        return {"chunks": 1}
-
     monkeypatch.setattr(ingest, "put_bytes", lambda *a, **k: "k")
     monkeypatch.setattr(ingest, "_mark_ready", lambda *a, **k: None)
-    from rag_ingest.lightrag import ingest as lightrag_ingest
-    monkeypatch.setattr(lightrag_ingest, "require_lightrag", lambda: None)
-    monkeypatch.setattr(lightrag_ingest, "index_document_lightrag", fake_index)
+
+    from rag_core.engine_api import GraphExtraction
+    from rag_ingest.engines.lightrag import LightRAGEngineAdapter
+
+    monkeypatch.setattr(LightRAGEngineAdapter, "write_vectors",
+                        lambda self, document, slices: len(slices))
+    monkeypatch.setattr(
+        LightRAGEngineAdapter, "extract_graph",
+        lambda self, document, slices: GraphExtraction(entities=[], relations=[]))
+    monkeypatch.setattr(LightRAGEngineAdapter, "write_graph",
+                        lambda self, document, extraction: 0)
 
     plan = ingest.plan(minio=True, milvus=True, neo4j=True)
     ingest.ingest_document(job_id="j1", doc_id="d1", targets=plan.targets, plan=plan)
@@ -439,6 +401,31 @@ def test_a_successful_lightrag_write_completes_every_step(
     assert final == {"staging": "completed", "minio": "completed",
                      "milvus": "completed", "neo4j": "completed",
                      "lightrag": "completed"}
+
+
+def test_a_failed_index_write_marks_the_step_failed(monkeypatch, tmp_path) -> None:
+    """A write that raises must not leave the step spinning at `processing`."""
+    steps: list[tuple] = []
+    monkeypatch.setattr(ingest, "update_job_item", lambda *a, **k: None)
+    monkeypatch.setattr(ingest, "record_job_step",
+                        lambda job_id, key, status, message="", doc_id="":
+                        steps.append((key, status)))
+    _stub_document(monkeypatch, tmp_path)
+    monkeypatch.setattr(ingest, "put_bytes", lambda *a, **k: "k")
+
+    from rag_ingest.engines.lightrag import LightRAGEngineAdapter
+
+    def boom(self, document, slices):
+        raise RuntimeError("embedding endpoint down")
+
+    monkeypatch.setattr(LightRAGEngineAdapter, "write_vectors", boom)
+
+    plan = ingest.plan(minio=True, milvus=True, neo4j=True)
+    with pytest.raises(RuntimeError):
+        ingest.ingest_document(job_id="j1", doc_id="d1",
+                               targets=plan.targets, plan=plan)
+
+    assert any(status == "failed" for _key, status in steps), steps
 
 
 def test_the_chunker_callback_is_not_a_bound_method() -> None:

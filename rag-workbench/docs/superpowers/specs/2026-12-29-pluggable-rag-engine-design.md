@@ -304,16 +304,41 @@ returned type: list  len: 1
 - **能力测试**：`supports_graph=False` 的引擎，`extract_graph` 抛
   `EngineUnsupported` 而非静默返回空。
 
-## 9. 实施顺序
+## 9. 实施顺序（已完成，2026-12-30）
 
-1. **探查 LightRAG 拆解可行性**（半天，不改代码）。写一个脚本：从 `LightRAGEngine`
-   取 `global_config` 等对象，单独调 `extract_entities`，看是否成立。这一步的结论
-   决定 §6 走主路还是退路。
-2. `rag_core/engine_api.py` + 契约测试（无引擎依赖）。
-3. `EngineRegistry` / `EngineRouter` + 测试。
-4. LightRAG 适配器，逐方法替换，每步跑全量（649 个测试是安全网）。
-5. `routes.py` 改用路由器。
-6. 文档更新（AGENTS.md、`docs/PIPELINE-DOCX.md`、README 两份）。
+1. ✅ **探查 LightRAG 拆解可行性** — 结论见 §6.1，主路可行。
+2. ✅ `rag_core/engine_api.py` + 契约测试（10 个）。
+3. ✅ `EngineRegistry` / `EngineRouter` + 测试（12 个）。
+4. ✅ LightRAG 适配器六方法，逐方法 TDD，每步跑全量。
+5. ✅ `routes.py` 改用路由器，答案在服务层合成。
+6. ✅ 文档更新。
+
+### 实施中的三处调整（与最初的计划不同）
+
+**一、存储归属改成"适配器自持"（A1）。** 最初计划让 LightRAG 继续写它的 SDK
+storage、适配器只做包装。实施时发现那会造成两套 id 体系：端口层是
+`<doc_id>-<index>`，LightRAG 是 `<doc_id>-chunk-<NNN>`，同一个集合里混用会让
+检索"查不到"看起来像"空索引"。于是读写都走端口层，LightRAG 只剩切分与抽取。
+
+代价是**检索也必须自己实现**——LightRAG 的 `aquery` 读它自己的 KV，而写入不再
+填充它们。这就是 `search_hybrid` 从"映射到 LightRAG 的 mix"变成"端口层自实现"的
+原因。
+
+**二、`search_hybrid` 的 GRAPH 模式弱于 LightRAG 的 `local`。** `local` 沿
+"实体→切片"链接走，而 `VectorRow` 没有这个字段。现在的做法是：图谱搜到实体名 →
+拼进查询 → 再搜向量。要补上需要给 `VectorRow` 加一列，那是契约变更，未做。
+
+**三、融合用 RRF（倒数排名融合），不是加权。** 余弦相似度与图谱命中数不同量纲，
+任何系数都只在这个文件里有意义。RRF 只用排序，任一侧改打分自动适配。
+
+### 测试增长
+
+649 → 709（+60）。新增文件：
+`test_engine_contract.py`（10）、`test_engine_router.py`（12）、
+`test_engine_adapter_chunk.py`（7）、`test_engine_adapter_extract.py`（6）、
+`test_engine_adapter_write.py`（10）、`test_engine_adapter_retrieval.py`（8）、
+`test_query_route.py`（7）。旧的 `test_engine_adapter_search.py` 随其钉住的
+LightRAG 模式映射一起删除。
 
 ## 10. 待定
 

@@ -93,10 +93,12 @@ async def _forward_query(req: ChatRequest, history: list[dict[str, str]]) -> dic
         "collection_name": req.collection_name,
         "conversation_history": history,
     }
-    # The graph retriever is asked for a wider candidate pool than it returns;
-    # `chunk_top_k` is how many of them end up in the answer.
+    # The service widens its own candidate pool (the adapter multiplies for the
+    # hybrid merge), so `top_k` here is what the page asked for. It used to send
+    # `top_k * 10` for LightRAG's retriever; that no longer means anything, and
+    # sending it would only look like a bigger request than it is.
     payload["mode"] = req.lightrag_mode
-    payload["top_k"] = min(max(req.top_k * 10, 20), 200)
+    payload["top_k"] = req.top_k
     payload["chunk_top_k"] = req.top_k
     try:
         result = await asyncio.wait_for(
